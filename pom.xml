@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>ua.karazin.networks</groupId>
-    <artifactId>lab6-secure-channel</artifactId>
+    <artifactId>lab7-secure-channel</artifactId>
     <version>1.0.0</version>
     <packaging>pom</packaging>
 

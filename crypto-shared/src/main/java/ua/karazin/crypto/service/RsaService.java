@@ -18,7 +18,6 @@ public class RsaService implements IRsaService {
     @Override
     public RsaKeys generateCryptoKeys() {
         try {
-            // make new rsa keys
             KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
             generator.initialize(2048);
             KeyPair pair = generator.generateKeyPair();

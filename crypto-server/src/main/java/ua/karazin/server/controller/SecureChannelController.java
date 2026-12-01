@@ -5,14 +5,18 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import ua.karazin.crypto.model.AesKey;
+import ua.karazin.crypto.model.EncryptedMessageRequest;
+import ua.karazin.crypto.model.EncryptedMessageResponse;
 import ua.karazin.crypto.model.RsaKeys;
+import ua.karazin.crypto.model.SessionHandshakeRequest;
 import ua.karazin.crypto.model.SessionSetupData;
 import ua.karazin.crypto.service.IAesService;
+import ua.karazin.crypto.service.IIntegrityService;
 import ua.karazin.crypto.service.IRsaService;
 import ua.karazin.server.storage.InMemoryStorage;
+import ua.karazin.server.storage.SessionInfo;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
+import java.time.Instant;
 import java.util.Map;
 
 @RestController
@@ -21,12 +25,18 @@ public class SecureChannelController {
 
     private final IRsaService rsaService;
     private final IAesService aesService;
+    private final IIntegrityService integrityService;
     private final InMemoryStorage storage;
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public SecureChannelController(IRsaService rsaService, IAesService aesService, InMemoryStorage storage) {
+    public SecureChannelController(
+            IRsaService rsaService,
+            IAesService aesService,
+            IIntegrityService integrityService,
+            InMemoryStorage storage) {
         this.rsaService = rsaService;
         this.aesService = aesService;
+        this.integrityService = integrityService;
         this.storage = storage;
     }
 
@@ -43,19 +53,25 @@ public class SecureChannelController {
     @PostMapping("/session")
     public ResponseEntity<String> createSession(
             @RequestHeader("x-rsa-id") int rsaId,
-            @RequestBody String encryptedPayload) {
+            @RequestBody SessionHandshakeRequest handshakeRequest) {
         try {
             RsaKeys rsaKeys = storage.getRsaKeys(rsaId);
             if (rsaKeys == null) {
                 return ResponseEntity.badRequest().body("Unknown x-rsa-id");
             }
 
-            // decrypt aes key with private rsa key
-            String json = rsaService.decrypt(rsaKeys.getPrivateKey(), encryptedPayload);
+            String json = rsaService.decrypt(rsaKeys.getPrivateKey(), handshakeRequest.getEncryptedSessionData());
             SessionSetupData setup = mapper.readValue(json, SessionSetupData.class);
 
-            storage.saveSession(setup.getSessionId(), new AesKey(setup.getKey(), setup.getIv()));
-            System.out.println("[Server] Saved session: " + setup.getSessionId() + " (RSA ID: " + rsaId + ")");
+            SessionInfo info = storage.saveSession(
+                    setup.getSessionId(),
+                    new AesKey(setup.getKey(), setup.getIv()),
+                    handshakeRequest.getClientPublicKey(),
+                    rsaId
+            );
+
+            System.out.println("[Server] Saved session: " + setup.getSessionId()
+                    + " (RSA ID: " + rsaId + ", Expires UTC: " + info.getExpiredAt() + ")");
             return ResponseEntity.ok("Session established");
         } catch (Exception e) {
             return ResponseEntity.badRequest().body("Session error: " + e.getMessage());
@@ -63,22 +79,49 @@ public class SecureChannelController {
     }
 
     @PostMapping("/message")
-    public ResponseEntity<String> receiveMessage(
+    public ResponseEntity<?> receiveMessage(
             @RequestHeader("x-session-id") String sessionId,
-            @RequestBody String encryptedMessage) {
+            @RequestBody EncryptedMessageRequest request) {
         try {
-            AesKey aesKey = storage.getSession(sessionId);
-            if (aesKey == null) {
-                return ResponseEntity.badRequest().body("Session not found");
+            SessionInfo session = storage.getSessionInfo(sessionId);
+            if (session == null) {
+                return ResponseEntity.status(401).body("Session not found");
             }
 
-            String originalText = aesService.decrypt(aesKey, encryptedMessage);
-            String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-            String reply = originalText + ". Received: " + now;
+            String originalText = aesService.decrypt(session.getAesKey(), request.getEncryptedMessage());
 
-            System.out.println("[Server] Session " + sessionId + " -> " + reply);
-            String encryptedReply = aesService.encrypt(aesKey, reply);
-            return ResponseEntity.ok(encryptedReply);
+            // Verify SHA-256 hash and RSA digital signature
+            boolean hashValid = integrityService.verifySha256(originalText, request.getPayloadHash());
+            boolean sigValid = integrityService.verifySignature(
+                    session.getClientPublicKey(),
+                    originalText,
+                    request.getDigitalSignature()
+            );
+
+            if (!hashValid || !sigValid) {
+                System.out.println("[Server] INTEGRITY VIOLATION in session " + sessionId
+                        + " (hashValid=" + hashValid + ", sigValid=" + sigValid + ")");
+                return ResponseEntity.badRequest().body("Integrity check failed: invalid hash or digital signature");
+            }
+
+            // Server always works with UTC time
+            String serverTimeUtc = Instant.now().toString();
+            String replyText = originalText + ". Received (UTC): " + serverTimeUtc;
+
+            RsaKeys serverRsaKeys = storage.getRsaKeys(session.getServerRsaId());
+            String replyHash = integrityService.computeSha256(replyText);
+            String replySignature = integrityService.sign(serverRsaKeys.getPrivateKey(), replyText);
+            String encryptedReply = aesService.encrypt(session.getAesKey(), replyText);
+
+            System.out.println("[Server] Session " + sessionId + " [Integrity OK] -> " + replyText);
+
+            EncryptedMessageResponse response = new EncryptedMessageResponse(
+                    encryptedReply,
+                    replyHash,
+                    replySignature,
+                    serverTimeUtc
+            );
+            return ResponseEntity.ok(response);
         } catch (Exception e) {
             return ResponseEntity.badRequest().body("Message error: " + e.getMessage());
         }

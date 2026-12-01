@@ -5,7 +5,9 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import ua.karazin.crypto.service.AesService;
 import ua.karazin.crypto.service.IAesService;
+import ua.karazin.crypto.service.IIntegrityService;
 import ua.karazin.crypto.service.IRsaService;
+import ua.karazin.crypto.service.IntegrityService;
 import ua.karazin.crypto.service.RsaService;
 
 @SpringBootApplication
@@ -23,5 +25,10 @@ public class ServerApplication {
     @Bean
     public IAesService aesService() {
         return new AesService();
+    }
+
+    @Bean
+    public IIntegrityService integrityService() {
+        return new IntegrityService();
     }
 }
